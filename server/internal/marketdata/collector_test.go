@@ -13,7 +13,8 @@ import (
 )
 
 type collectorTestStore struct {
-	shares []database.FundShare
+	shares   []database.FundShare
+	mappings []database.BenchmarkMapping
 }
 
 func (s *collectorTestStore) ListActiveFundShares(at time.Time) ([]database.FundShare, error) {
@@ -25,14 +26,24 @@ func (s *collectorTestStore) ListActiveFundShares(at time.Time) ([]database.Fund
 	}
 	return result, nil
 }
-func (s *collectorTestStore) ListActiveBenchmarkMappings(time.Time) ([]database.BenchmarkMapping, error) {
-	return nil, nil
+func (s *collectorTestStore) ListActiveBenchmarkMappings(at time.Time) ([]database.BenchmarkMapping, error) {
+	result := []database.BenchmarkMapping{}
+	for _, mapping := range s.mappings {
+		if !mapping.EffectiveFrom.After(at) {
+			result = append(result, mapping)
+		}
+	}
+	return result, nil
 }
-func (s *collectorTestStore) UpsertVerifiedFundShareMapping(share database.FundShare, _ string, effectiveAt time.Time) error {
+func (s *collectorTestStore) UpsertVerifiedFundShareMapping(share database.FundShare, benchmarkID string, effectiveAt time.Time) error {
 	// Simulate MySQL rounding the persisted timestamp just past the collector's
 	// in-memory timestamp. A re-query in the same refresh would exclude it.
+	if share.ID == "" {
+		share.ID = share.FundCode + "-" + share.ShareClass
+	}
 	share.EffectiveFrom = effectiveAt.Add(time.Millisecond)
 	s.shares = append(s.shares, share)
+	s.mappings = append(s.mappings, database.BenchmarkMapping{FundShareID: share.ID, BenchmarkID: benchmarkID, EffectiveFrom: effectiveAt})
 	return nil
 }
 func (s *collectorTestStore) UpsertDiscoveredFundShare(database.FundShare) error { return nil }
@@ -207,5 +218,49 @@ func TestETFTrackingDoesNotSubstituteMarketPriceForMissingNAV(t *testing.T) {
 	series, _, err := collector.freeTrackingSeries(context.Background(), database.FundShare{FundCode: "513100", Venue: "etf"})
 	if err == nil || series.Basis != "" {
 		t.Fatalf("series=%+v err=%v", series, err)
+	}
+}
+
+func TestRefreshETFSkipsOverviewForAlreadyMappedETFs(t *testing.T) {
+	overviewCalls := map[string]int{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/public/") {
+		case "fund_etf_spot_em":
+			_, _ = w.Write([]byte(`[
+				{"代码":"513100","名称":"纳指ETF国泰","最新价":2.2,"IOPV实时估值":2.0},
+				{"代码":"159501","名称":"纳指100ETF嘉实","最新价":1.5,"IOPV实时估值":1.45}
+			]`))
+		case "fund_overview_em":
+			code := r.URL.Query().Get("symbol")
+			overviewCalls[code]++
+			_, _ = w.Write([]byte(`[{"基金代码":"` + code + `","跟踪标的":"纳斯达克100指数"}]`))
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)
+	store := &collectorTestStore{
+		shares:   []database.FundShare{{ID: "s1", FundCode: "513100", ShareClass: "ETF", Venue: "etf", Active: true, EffectiveFrom: now.Add(-time.Hour)}},
+		mappings: []database.BenchmarkMapping{{FundShareID: "s1", BenchmarkID: "NASDAQ100_TR", EffectiveFrom: now.Add(-time.Hour)}},
+	}
+	snapshotStore := &collectorSnapshotStore{}
+	client := NewAKToolsClient(upstream.URL, time.Second)
+	client.Now = func() time.Time { return now }
+	collector := &Collector{
+		Store:     store,
+		Snapshots: &SnapshotService{Store: snapshotStore, Now: func() time.Time { return now }},
+		AKTools:   client,
+		Now:       func() time.Time { return now },
+	}
+	if err := collector.refreshETF(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if overviewCalls["513100"] != 0 || overviewCalls["159501"] != 1 {
+		t.Fatalf("overviewCalls=%v, want 513100=0 and 159501=1", overviewCalls)
+	}
+	if len(snapshotStore.snapshots) != 2 {
+		t.Fatalf("snapshots=%d, want 2", len(snapshotStore.snapshots))
 	}
 }

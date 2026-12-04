@@ -38,21 +38,12 @@ func TestTrackingErrorRequiresAdjustedCompatibleAndEnoughData(t *testing.T) {
 	}
 }
 
-func TestQDIIETFTrackingErrorUsesPreviousCompletedUSSession(t *testing.T) {
-	now := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
-	benchmark := make([]marketdata.SeriesPoint, 0, 151)
-	fund := make([]marketdata.SeriesPoint, 0, 150)
-	for i := 0; i < 151; i++ {
-		date := now.AddDate(0, 0, -151+i)
-		base := 100 * math.Pow(1.0005, float64(i))
-		benchmark = append(benchmark, marketdata.SeriesPoint{Date: date, Value: base})
-		if i > 0 {
-			fund = append(fund, marketdata.SeriesPoint{Date: date.AddDate(0, 0, 1), Value: base * (1 + 0.0001*math.Sin(float64(i)))})
-		}
+func TestTrackingSeriesSnapshotTypeMatchesVenue(t *testing.T) {
+	if got := trackingSeriesSnapshotType("etf"); got != "fund_etf_tracking_series" {
+		t.Fatalf("etf snapshot key=%q, want fund_etf_tracking_series", got)
 	}
-	value, count, through, reason := marketdata.AnnualizedQDIIETFTrackingError(fund, "adjusted_close_cny", benchmark, "adjusted_close_cny_proxy", now)
-	if reason != "" || count < 120 || value <= 0 || value > 0.01 || !through.Before(now) {
-		t.Fatalf("value=%f count=%d through=%s reason=%s", value, count, through, reason)
+	if got := trackingSeriesSnapshotType("otc"); got != "fund_cumulative_nav_proxy" {
+		t.Fatalf("otc snapshot key=%q, want fund_cumulative_nav_proxy", got)
 	}
 }
 

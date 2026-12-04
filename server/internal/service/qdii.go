@@ -122,7 +122,7 @@ func (s *QDIIService) Assist(userID, planID, destinationID string, remainingNeed
 		return result, err
 	}
 	for _, share := range shares {
-		candidate := QDIICandidate{FundCode: share.FundCode, Name: share.Name, ShareClass: share.ShareClass, Venue: share.Venue, RemainingNeedCents: remainingNeed, NextOpenDate: unknownValue[string]("下一开放日未知"), DailyLimitCents: unknownValue[int64]("渠道限额未知"), MinimumCents: unknownValue[int64]("最低申购额未知"), RemainingPurchaseDays: unknownValue[int]("剩余可申购日未知"), ExecutableCapacityCents: unknownValue[int64]("无法估算容量"), TrackingError: s.trackingError(share.FundCode, destination.BenchmarkID), Price: unknownValue[float64]("行情未知"), IOPV: unknownValue[float64]("IOPV 未知"), PremiumRate: unknownValue[float64]("溢折率未知")}
+		candidate := QDIICandidate{FundCode: share.FundCode, Name: share.Name, ShareClass: share.ShareClass, Venue: share.Venue, RemainingNeedCents: remainingNeed, NextOpenDate: unknownValue[string]("下一开放日未知"), DailyLimitCents: unknownValue[int64]("渠道限额未知"), MinimumCents: unknownValue[int64]("最低申购额未知"), RemainingPurchaseDays: unknownValue[int]("剩余可申购日未知"), ExecutableCapacityCents: unknownValue[int64]("无法估算容量"), TrackingError: s.trackingError(share.FundCode, share.Venue, destination.BenchmarkID), Price: unknownValue[float64]("行情未知"), IOPV: unknownValue[float64]("IOPV 未知"), PremiumRate: unknownValue[float64]("溢折率未知")}
 		if share.Venue == "etf" {
 			s.addETF(&candidate, share.FundCode)
 		} else {
@@ -497,7 +497,7 @@ func (s *QDIIService) addETF(c *QDIICandidate, code string) {
 func validPositive(value *float64) bool {
 	return value != nil && *value > 0 && !math.IsInf(*value, 0) && !math.IsNaN(*value)
 }
-func (s *QDIIService) trackingError(code, benchmark string) AssistantValue[float64] {
+func (s *QDIIService) trackingError(code, venue, benchmark string) AssistantValue[float64] {
 	var fund, base seriesSnapshot
 	fundSnap, err := s.snapshot("fund_adj_nav", code, &fund)
 	baseSnap, baseErr := s.snapshot("benchmark_total_return", benchmark, &base)
@@ -515,7 +515,7 @@ func (s *QDIIService) trackingError(code, benchmark string) AssistantValue[float
 			display := fmt.Sprintf("%.2f%% · 相对 %s%s · %d 个共同观测日 · %s", cached.Value*100, cached.BenchmarkSymbol, basisLabel, cached.Count, cached.Through.Format("2006-01-02"))
 			return knownValue(cached.Value, display, cachedSnap.Provider, cachedSnap.SourceURL, cached.Through, fresh)
 		}
-		fundSnap, err = s.snapshot("fund_cumulative_nav_proxy", code, &fund)
+		fundSnap, err = s.snapshot(trackingSeriesSnapshotType(venue), code, &fund)
 		baseSnap, baseErr = s.snapshot("benchmark_etf_proxy_cny", benchmark, &base)
 		proxy = true
 	}
@@ -540,6 +540,12 @@ func (s *QDIIService) trackingError(code, benchmark string) AssistantValue[float
 		display = fmt.Sprintf("%.2f%% · 相对 %s · 免费代理口径 · %d 个共同观测日 · %s", value*100, label, count, through.Format("2006-01-02"))
 	}
 	return knownValue(value, display, fundSnap.Provider+" + "+baseSnap.Provider, fundSnap.SourceURL+" | "+baseSnap.SourceURL, through, fresh)
+}
+func trackingSeriesSnapshotType(venue string) string {
+	if venue == "etf" {
+		return "fund_etf_tracking_series"
+	}
+	return "fund_cumulative_nav_proxy"
 }
 func TrackingError(fund []marketdata.SeriesPoint, fundBasis string, benchmark []marketdata.SeriesPoint, benchmarkBasis string, now time.Time) (float64, int, time.Time, string) {
 	return marketdata.AnnualizedTrackingError(fund, fundBasis, benchmark, benchmarkBasis, now)

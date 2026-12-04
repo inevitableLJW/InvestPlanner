@@ -10,6 +10,7 @@ RUN pip install --no-cache-dir \
     "uvicorn==0.35.0"
 
 WORKDIR /usr/local/lib/python3.13/site-packages/aktools
+ENV TZ=Asia/Shanghai
 EXPOSE 8080
 CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "--worker-class", "uvicorn.workers.UvicornWorker", "main:app"]
 

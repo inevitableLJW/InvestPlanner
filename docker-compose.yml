@@ -10,6 +10,8 @@ services:
         AKSHARE_VERSION: 1.18.64
     image: invest-planner-aktools:0.0.91-akshare-1.18.64
     restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
     networks:
       - backend
       - egress

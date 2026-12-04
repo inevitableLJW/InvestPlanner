@@ -109,3 +109,59 @@ func TestUSBenchmarkIgnoresAncientAdjustmentButRejectsCurrentInvalidPrice(t *tes
 		t.Fatal("accepted bad current price")
 	}
 }
+
+func TestTrackingErrorRejectsOutlierJumpsDateShiftsAndUncorrelatedSeries(t *testing.T) {
+	now := time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC)
+	base := make([]SeriesPoint, 160)
+	fund := make([]SeriesPoint, 160)
+	price := 100.0
+	fundPrice := 1.0
+	for i := range base {
+		date := now.AddDate(0, 0, i-159)
+		if i > 0 {
+			// Deterministic Nasdaq-like daily volatility (~1.3% daily => ~20% annualized).
+			ret := 0.014*math.Sin(float64(i)*1.3) + 0.009*math.Cos(float64(i)*2.7)
+			price *= 1 + ret
+			fundPrice *= 1 + ret + 0.0004*math.Sin(float64(i)*0.7)
+		}
+		base[i] = SeriesPoint{Date: date, Value: price}
+		fund[i] = SeriesPoint{Date: date, Value: fundPrice}
+	}
+
+	// Normal closely-tracking fund passes with low realistic annualized tracking error.
+	te, count, _, reason := AnnualizedTrackingError(fund, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now)
+	if reason != "" || count != 159 || te <= 0 || te > 0.02 {
+		t.Fatalf("expected realistic tracking error, got te=%f count=%d reason=%q", te, count, reason)
+	}
+
+	// 1) Single-day abnormal jump (e.g., unadjusted split or corrupted NAV tick) must be rejected.
+	jumped := append([]SeriesPoint(nil), fund...)
+	for i := 80; i < len(jumped); i++ {
+		jumped[i].Value *= 0.8
+	}
+	if _, _, _, reason := AnnualizedTrackingError(jumped, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now); reason != "收益序列存在单日异常跳变" {
+		t.Fatalf("expected outlier jump rejection, got reason=%q", reason)
+	}
+
+	// 2) 1-day date shift between fund NAV and US benchmark (would otherwise produce ~25%+ TE).
+	shifted := make([]SeriesPoint, len(fund)-1)
+	for i := 0; i < len(shifted); i++ {
+		shifted[i] = SeriesPoint{Date: base[i+1].Date, Value: fund[i].Value}
+	}
+	if _, _, _, reason := AnnualizedTrackingError(shifted, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now); reason != "基金净值与基准日期存在错位" {
+		t.Fatalf("expected date-shift rejection, got reason=%q", reason)
+	}
+
+	// 3) Uncorrelated series must be rejected instead of producing inflated tracking error.
+	uncorrelated := make([]SeriesPoint, len(fund))
+	uPrice := 1.0
+	for i := range uncorrelated {
+		if i > 0 {
+			uPrice *= 1 + 0.012*math.Sin(float64(i)*4.1)
+		}
+		uncorrelated[i] = SeriesPoint{Date: base[i].Date, Value: uPrice}
+	}
+	if _, _, _, reason := AnnualizedTrackingError(uncorrelated, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now); reason != "基金净值与基准收益相关性异常" {
+		t.Fatalf("expected low-correlation rejection, got reason=%q", reason)
+	}
+}

@@ -15,7 +15,11 @@ type TrackingErrorResult struct {
 	BenchmarkSymbol string    `json:"benchmarkSymbol"`
 }
 
-const TrackingMethodVersion = 4
+const (
+	TrackingMethodVersion  = 5
+	maxDailyTrackingDiff   = 0.10
+	minTrackingCorrelation = 0.80
+)
 
 func trackingWindow(points []SeriesPoint, now time.Time) []SeriesPoint {
 	from := now.AddDate(-1, 0, -30)
@@ -31,6 +35,12 @@ func trackingWindow(points []SeriesPoint, now time.Time) []SeriesPoint {
 // Return observations must cover the same start AND end date. Comparing a
 // multi-day fund return to a one-day benchmark return creates false tracking error.
 type returnInterval struct{ From, To time.Time }
+
+type matchedReturn struct {
+	Interval returnInterval
+	Fund     float64
+	Base     float64
+}
 
 func validSeries(points []SeriesPoint, now time.Time) bool {
 	seen := map[time.Time]bool{}
@@ -55,83 +65,59 @@ func AnnualizedTrackingError(fund []SeriesPoint, fundBasis string, benchmark []S
 	}
 	fundReturns := seriesReturns(fund, now.AddDate(-1, 0, 0))
 	baseReturns := seriesReturns(benchmark, now.AddDate(-1, 0, 0))
-	diffs := []float64{}
+	matched := make([]matchedReturn, 0, len(fundReturns))
 	var through time.Time
-	for date, fundReturn := range fundReturns {
-		if baseReturn, ok := baseReturns[date]; ok {
-			diffs = append(diffs, fundReturn-baseReturn)
-			if date.To.After(through) {
-				through = date.To
+	for interval, fundReturn := range fundReturns {
+		if baseReturn, ok := baseReturns[interval]; ok {
+			matched = append(matched, matchedReturn{Interval: interval, Fund: fundReturn, Base: baseReturn})
+			if interval.To.After(through) {
+				through = interval.To
 			}
 		}
 	}
-	return annualizeTrackingDiffs(diffs, through, now)
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Interval.To.Equal(matched[j].Interval.To) {
+			return matched[i].Interval.From.Before(matched[j].Interval.From)
+		}
+		return matched[i].Interval.To.Before(matched[j].Interval.To)
+	})
+	return annualizeMatchedReturns(matched, through, now)
 }
 
-// AnnualizedQDIIETFTrackingError aligns a mainland ETF close with the latest
-// completed US session before that China trading date. This avoids comparing a
-// China close with the later QQQ/SPY close from the same calendar date and also
-// aggregates US returns across mainland holidays.
-func AnnualizedQDIIETFTrackingError(fund []SeriesPoint, fundBasis string, benchmark []SeriesPoint, benchmarkBasis string, now time.Time) (float64, int, time.Time, string) {
-	validFundBasis := fundBasis == "adjusted_close_cny" || fundBasis == "close_cny_no_corporate_action"
-	if !validFundBasis || benchmarkBasis != "adjusted_close_cny_proxy" {
-		return 0, 0, time.Time{}, "收益口径不兼容"
-	}
-	fund, benchmark = trackingWindow(fund, now), trackingWindow(benchmark, now)
-	if !validSeries(fund, now) || !validSeries(benchmark, now) {
-		return 0, 0, time.Time{}, "收益序列包含无效数值、重复或未来日期"
-	}
-	fund = append([]SeriesPoint(nil), fund...)
-	benchmark = append([]SeriesPoint(nil), benchmark...)
-	sort.Slice(fund, func(i, j int) bool { return fund[i].Date.Before(fund[j].Date) })
-	sort.Slice(benchmark, func(i, j int) bool { return benchmark[i].Date.Before(benchmark[j].Date) })
-	from := now.AddDate(-1, 0, 0)
-	diffs := []float64{}
-	var through time.Time
-	for i := 1; i < len(fund); i++ {
-		if fund[i].Date.Before(from) || fund[i-1].Value <= 0 {
-			continue
-		}
-		previousBase, _, previousOK := latestPointBefore(benchmark, fund[i-1].Date)
-		currentBase, currentDate, currentOK := latestPointBefore(benchmark, fund[i].Date)
-		if !previousOK || !currentOK || previousBase <= 0 || currentDate.IsZero() {
-			continue
-		}
-		if fund[i].Date.Sub(currentDate) > 7*24*time.Hour {
-			continue
-		}
-		fundReturn := fund[i].Value/fund[i-1].Value - 1
-		baseReturn := currentBase/previousBase - 1
-		diffs = append(diffs, fundReturn-baseReturn)
-		if currentDate.After(through) {
-			through = currentDate
-		}
-	}
-	return annualizeTrackingDiffs(diffs, through, now)
-}
-
-func latestPointBefore(points []SeriesPoint, cutoff time.Time) (float64, time.Time, bool) {
-	for i := len(points) - 1; i >= 0; i-- {
-		if points[i].Date.Before(cutoff) {
-			return points[i].Value, points[i].Date, true
-		}
-	}
-	return 0, time.Time{}, false
-}
-
-func annualizeTrackingDiffs(diffs []float64, through, now time.Time) (float64, int, time.Time, string) {
-	if len(diffs) < 120 {
-		return 0, len(diffs), through, "共同观测日不足 120 个"
+func annualizeMatchedReturns(matched []matchedReturn, through, now time.Time) (float64, int, time.Time, string) {
+	if len(matched) < 120 {
+		return 0, len(matched), through, "共同观测日不足 120 个"
 	}
 	if now.Sub(through) > 14*24*time.Hour {
-		return 0, len(diffs), through, "数据已陈旧"
+		return 0, len(matched), through, "数据已陈旧"
 	}
+	fundVals := make([]float64, len(matched))
+	baseVals := make([]float64, len(matched))
+	diffs := make([]float64, len(matched))
 	mean := 0.0
-	for _, value := range diffs {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return 0, len(diffs), through, "收益序列包含无效数值"
+	for i, item := range matched {
+		if math.IsNaN(item.Fund) || math.IsInf(item.Fund, 0) || math.IsNaN(item.Base) || math.IsInf(item.Base, 0) {
+			return 0, len(matched), through, "收益序列包含无效数值"
 		}
-		mean += value
+		diff := item.Fund - item.Base
+		if math.IsNaN(diff) || math.IsInf(diff, 0) {
+			return 0, len(matched), through, "收益序列包含无效数值"
+		}
+		if math.Abs(diff) > maxDailyTrackingDiff {
+			return 0, len(matched), through, "收益序列存在单日异常跳变"
+		}
+		fundVals[i] = item.Fund
+		baseVals[i] = item.Base
+		diffs[i] = diff
+		mean += diff
+	}
+	if corr, ok := pearsonCorrelation(fundVals, baseVals); ok && corr < minTrackingCorrelation {
+		lagForward, okForward := pearsonCorrelation(fundVals[1:], baseVals[:len(baseVals)-1])
+		lagBackward, okBackward := pearsonCorrelation(fundVals[:len(fundVals)-1], baseVals[1:])
+		if (okForward && lagForward >= minTrackingCorrelation) || (okBackward && lagBackward >= minTrackingCorrelation) {
+			return 0, len(matched), through, "基金净值与基准日期存在错位"
+		}
+		return 0, len(matched), through, "基金净值与基准收益相关性异常"
 	}
 	mean /= float64(len(diffs))
 	sum := 0.0
@@ -144,6 +130,37 @@ func annualizeTrackingDiffs(diffs []float64, through, now time.Time) (float64, i
 		return 0, len(diffs), through, "收益数值超出有效范围"
 	}
 	return value, len(diffs), through, ""
+}
+
+func pearsonCorrelation(xs, ys []float64) (float64, bool) {
+	if len(xs) != len(ys) || len(xs) < 2 {
+		return 0, false
+	}
+	meanX, meanY := 0.0, 0.0
+	for i := range xs {
+		meanX += xs[i]
+		meanY += ys[i]
+	}
+	meanX /= float64(len(xs))
+	meanY /= float64(len(ys))
+	var cov, varX, varY float64
+	for i := range xs {
+		dx := xs[i] - meanX
+		dy := ys[i] - meanY
+		cov += dx * dy
+		varX += dx * dx
+		varY += dy * dy
+	}
+	stdX := math.Sqrt(varX / float64(len(xs)-1))
+	stdY := math.Sqrt(varY / float64(len(ys)-1))
+	if stdX <= 1e-6 || stdY <= 1e-6 {
+		return 0, false
+	}
+	denom := math.Sqrt(varX * varY)
+	if denom <= 0 || math.IsNaN(denom) || math.IsInf(denom, 0) {
+		return 0, false
+	}
+	return cov / denom, true
 }
 
 func seriesReturns(points []SeriesPoint, from time.Time) map[returnInterval]float64 {

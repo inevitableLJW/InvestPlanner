@@ -195,29 +195,8 @@ func (c *AKToolsClient) FundCumulativeNAV(ctx context.Context, code string) (NAV
 	return NAVSeries{FundCode: code, Basis: "cumulative_nav_proxy", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: c.Now().UTC()}}, nil
 }
 
-// FundETFAdjustedClose returns a domestic ETF's CNY-denominated, forward-adjusted
-// daily close series. It is compared with the CNY-converted QQQ/SPY series.
-func (c *AKToolsClient) FundETFAdjustedClose(ctx context.Context, code string) (NAVSeries, error) {
-	now := c.Now().UTC()
-	rows, source, err := c.rows(ctx, "fund_etf_hist_em", url.Values{
-		"symbol":     {code},
-		"period":     {"daily"},
-		"start_date": {now.AddDate(-1, 0, -30).Format("20060102")},
-		"end_date":   {now.Format("20060102")},
-		"adjust":     {"qfq"},
-	})
-	if err != nil {
-		return NAVSeries{}, err
-	}
-	points, err := parsePoints(rows, []string{"日期", "date"}, []string{"收盘", "close"})
-	if err != nil {
-		return NAVSeries{}, err
-	}
-	return NAVSeries{FundCode: code, Basis: "adjusted_close_cny", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: now}}, nil
-}
-
 // FundETFCumulativeNAV returns the exchange-traded fund's published cumulative
-// NAV. It is preferred over market prices for conventional fund tracking error.
+// NAV. It is used as a NAV fallback when the public cumulative-NAV endpoint is unavailable.
 func (c *AKToolsClient) FundETFCumulativeNAV(ctx context.Context, code string) (NAVSeries, error) {
 	now := c.Now().UTC()
 	rows, source, err := c.rows(ctx, "fund_etf_fund_info_em", url.Values{
@@ -233,46 +212,6 @@ func (c *AKToolsClient) FundETFCumulativeNAV(ctx context.Context, code string) (
 		return NAVSeries{}, err
 	}
 	return NAVSeries{FundCode: code, Basis: "cumulative_nav_proxy", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: now}}, nil
-}
-
-// FundETFUnadjustedCloseNoActions is a controlled fallback for outages of the
-// adjusted EastMoney series. Raw Sina closes are accepted only when the last
-// year has no reported cash dividend and no scale jump that could be a split.
-func (c *AKToolsClient) FundETFUnadjustedCloseNoActions(ctx context.Context, code string) (NAVSeries, error) {
-	now := c.Now().UTC()
-	prefix := "sz"
-	if strings.HasPrefix(code, "5") {
-		prefix = "sh"
-	}
-	symbol := prefix + code
-	rows, source, err := c.rows(ctx, "fund_etf_hist_sina", url.Values{"symbol": {symbol}})
-	if err != nil {
-		return NAVSeries{}, err
-	}
-	points, err := parsePoints(rows, []string{"date", "日期"}, []string{"close", "收盘"})
-	if err != nil {
-		return NAVSeries{}, err
-	}
-	cutoff := now.AddDate(-1, 0, -30)
-	dividends, dividendSource, err := c.rowsAllowEmpty(ctx, "fund_etf_dividend_sina", url.Values{"symbol": {symbol}})
-	if err != nil {
-		return NAVSeries{}, err
-	}
-	for _, row := range dividends {
-		if date := parseOptionalDate(first(row, "日期", "date")); date != nil && !date.Before(cutoff) {
-			return NAVSeries{}, fmt.Errorf("ETF fallback series has a recent dividend")
-		}
-	}
-	for i := 1; i < len(points); i++ {
-		if points[i].Date.Before(cutoff) || points[i-1].Value <= 0 {
-			continue
-		}
-		ratio := points[i].Value / points[i-1].Value
-		if ratio < 0.67 || ratio > 1.5 {
-			return NAVSeries{}, fmt.Errorf("ETF fallback series has a possible scale change")
-		}
-	}
-	return NAVSeries{FundCode: code, Basis: "close_cny_no_corporate_action", Points: points, Meta: SourceMeta{Provider: "aktools-sina", SourceURL: source + " | " + dividendSource, ObservedAt: points[len(points)-1].Date, FetchedAt: now}}, nil
 }
 
 // USFundAdjustedClose uses the free AKShare/Sina adjusted daily series for the
@@ -357,7 +296,7 @@ func CNYAdjustedBenchmark(etf, fx BenchmarkSeries) (BenchmarkSeries, error) {
 	points := make([]SeriesPoint, 0, len(etf.Points))
 	for _, point := range etf.Points {
 		rate := 0.0
-		for lag := 0; lag <= 7; lag++ {
+		for lag := 0; lag <= 14; lag++ {
 			if value, ok := fxByDate[point.Date.AddDate(0, 0, -lag)]; ok {
 				rate = value
 				break
@@ -548,7 +487,7 @@ func parsePoints(rows []map[string]any, dateKeys, valueKeys []string, since ...t
 func parseDate(v string) (time.Time, error) {
 	for _, layout := range []string{"2006-01-02", "2006-01-02T15:04:05.000", time.RFC3339, "20060102", "2006/01/02"} {
 		if parsed, err := time.Parse(layout, v); err == nil {
-			return parsed, nil
+			return time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.UTC), nil
 		}
 	}
 	return time.Time{}, fmt.Errorf("invalid date")

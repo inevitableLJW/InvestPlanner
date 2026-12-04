@@ -12,6 +12,8 @@ services:
     image: ghcr.io/inevitableljw/invest-planner-aktools:latest
     pull_policy: always
     restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
     networks:
       - backend
       - egress

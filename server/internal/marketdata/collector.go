@@ -54,12 +54,12 @@ func (c *Collector) Refresh(ctx context.Context) []error {
 	// series jobs can occupy every collector slot. This keeps first startup from
 	// showing an empty QDII/FX panel for several minutes.
 	errs := c.runJobs(ctx, []func(context.Context) error{c.refreshPurchases, c.refreshFX})
-	// The free tracking job and the broad ETF quote job both fan out to
-	// EastMoney. Running them together makes the NAV endpoint substantially
-	// less reliable, so finish the smaller tracking set before starting the
-	// broad quote refresh.
+	// Run ETF quote discovery and tracking-error calculation sequentially so
+	// they do not fan out to EastMoney simultaneously, while still ensuring
+	// newly discovered ETFs have tracking snapshots on the first refresh.
+	errs = append(errs, c.runJobs(ctx, []func(context.Context) error{c.refreshETF})...)
 	errs = append(errs, c.runJobs(ctx, []func(context.Context) error{c.refreshFreeTracking})...)
-	jobs := []func(context.Context) error{c.refreshETF}
+	jobs := []func(context.Context) error{}
 	if c.Tushare != nil {
 		jobs = append(jobs, c.refreshTushareNAV, c.refreshTushareBenchmarks, c.refreshTushareCalendar, c.refreshTushareFX)
 	}
@@ -348,6 +348,20 @@ func (c *Collector) refreshETF(ctx context.Context) error {
 	if c.Now != nil {
 		now = c.Now().UTC()
 	}
+	mappedETFCodes := map[string]bool{}
+	if shares, shareErr := c.Store.ListActiveFundShares(now); shareErr == nil {
+		if mappings, mapErr := c.Store.ListActiveBenchmarkMappings(now); mapErr == nil {
+			mappedShareIDs := make(map[string]bool, len(mappings))
+			for _, mapping := range mappings {
+				mappedShareIDs[mapping.FundShareID] = true
+			}
+			for _, share := range shares {
+				if share.Venue == "etf" && mappedShareIDs[share.ID] {
+					mappedETFCodes[share.FundCode] = true
+				}
+			}
+		}
+	}
 	for _, item := range items {
 		name := item.Name
 		if name == "" {
@@ -356,7 +370,7 @@ func (c *Collector) refreshETF(ctx context.Context) error {
 		if err := c.Store.UpsertDiscoveredFundShare(database.FundShare{FundCode: item.FundCode, ShareClass: "ETF", Name: name, Venue: "etf", Active: true, EffectiveFrom: now, CreatedBy: systemActor, UpdatedBy: systemActor}); err != nil {
 			return err
 		}
-		if possibleSupportedBenchmark(name) {
+		if !mappedETFCodes[item.FundCode] && possibleSupportedBenchmark(name) {
 			overview, overviewErr := c.AKTools.Overview(ctx, item.FundCode)
 			if overviewErr == nil {
 				if benchmarkID, ok := exactBenchmarkID(overview.TrackingTarget); ok {
@@ -364,6 +378,7 @@ func (c *Collector) refreshETF(ctx context.Context) error {
 					if err := c.Store.UpsertVerifiedFundShareMapping(share, benchmarkID, now); err != nil {
 						return err
 					}
+					mappedETFCodes[item.FundCode] = true
 				}
 			}
 		}

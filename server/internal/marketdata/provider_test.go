@@ -129,13 +129,7 @@ func TestAKToolsFreeTrackingProxyContracts(t *testing.T) {
 			if r.URL.Query().Get("indicator") != "累计净值走势" {
 				t.Fatalf("indicator=%q", r.URL.Query().Get("indicator"))
 			}
-			_, _ = w.Write([]byte(`[{"净值日期":"2026-08-20T00:00:00.000","累计净值":2.0},{"净值日期":"2026-08-21T00:00:00.000","累计净值":2.1}]`))
-		case "fund_etf_hist_em":
-			query := r.URL.Query()
-			if query.Get("symbol") != "159501" || query.Get("period") != "daily" || query.Get("adjust") != "qfq" || query.Get("start_date") != "20250722" || query.Get("end_date") != "20260821" {
-				t.Fatalf("query=%v", query)
-			}
-			_, _ = w.Write([]byte(`[{"日期":"2026-08-20T00:00:00.000","收盘":1.2},{"日期":"2026-08-21T00:00:00.000","收盘":1.21}]`))
+			_, _ = w.Write([]byte(`[{"净值日期":"2026-08-20T00:00:00+08:00","累计净值":2.0},{"净值日期":"2026-08-21T00:00:00.000","累计净值":2.1}]`))
 		case "fund_etf_fund_info_em":
 			query := r.URL.Query()
 			if query.Get("fund") != "159501" || query.Get("start_date") != "20250722" || query.Get("end_date") != "20260821" {
@@ -160,9 +154,8 @@ func TestAKToolsFreeTrackingProxyContracts(t *testing.T) {
 	if err != nil || fund.Basis != "cumulative_nav_proxy" || len(fund.Points) != 2 {
 		t.Fatalf("fund=%+v err=%v", fund, err)
 	}
-	domesticETF, err := client.FundETFAdjustedClose(context.Background(), "159501")
-	if err != nil || domesticETF.Basis != "adjusted_close_cny" || len(domesticETF.Points) != 2 {
-		t.Fatalf("domestic ETF=%+v err=%v", domesticETF, err)
+	if !fund.Points[0].Date.Equal(time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("RFC3339 date was not normalized to canonical UTC calendar date: %v", fund.Points[0].Date)
 	}
 	etfNAV, err := client.FundETFCumulativeNAV(context.Background(), "159501")
 	if err != nil || etfNAV.Basis != "cumulative_nav_proxy" || len(etfNAV.Points) != 2 {
@@ -209,26 +202,25 @@ func TestAKToolsSAFEReferenceRatesUseLatestUSDAndHKD(t *testing.T) {
 	}
 }
 
-func TestAKToolsETFTrackingFallbackRequiresNoCorporateActions(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch strings.TrimPrefix(r.URL.Path, "/api/public/") {
-		case "fund_etf_hist_sina":
-			if r.URL.Query().Get("symbol") != "sz159501" {
-				t.Fatalf("symbol=%q", r.URL.Query().Get("symbol"))
-			}
-			_, _ = w.Write([]byte(`[{"date":"2026-08-20T00:00:00.000","close":1.2},{"date":"2026-08-21T00:00:00.000","close":1.21}]`))
-		case "fund_etf_dividend_sina":
-			_, _ = w.Write([]byte(`[]`))
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer server.Close()
-	client := NewAKToolsClient(server.URL, time.Second)
-	client.Now = func() time.Time { return time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC) }
-	series, err := client.FundETFUnadjustedCloseNoActions(context.Background(), "159501")
-	if err != nil || series.Basis != "close_cny_no_corporate_action" || len(series.Points) != 2 {
-		t.Fatalf("series=%+v err=%v", series, err)
+func TestCNYAdjustedBenchmarkBridgesLongHolidayFXGap(t *testing.T) {
+	etf := BenchmarkSeries{
+		BenchmarkID: "QQQ",
+		Basis:       "adjusted_close_usd_proxy",
+		Points: []SeriesPoint{
+			{Date: time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC), Value: 500},
+		},
+	}
+	fx := BenchmarkSeries{
+		BenchmarkID: "USDCNY",
+		Basis:       "safe_middle_rate",
+		Points: []SeriesPoint{
+			// 10-day gap simulating National Day / Spring Festival holiday.
+			{Date: time.Date(2026, 9, 29, 0, 0, 0, 0, time.UTC), Value: 7.0},
+		},
+	}
+	combined, err := CNYAdjustedBenchmark(etf, fx)
+	if err != nil || len(combined.Points) != 1 || combined.Points[0].Value != 3500 {
+		t.Fatalf("combined=%+v err=%v", combined, err)
 	}
 }
 
