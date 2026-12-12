@@ -83,6 +83,53 @@ func TestFundCumulativeNAVSkipsNullObservationsWithoutZeroFilling(t *testing.T) 
 	}
 }
 
+func TestFundAdjustedNAVProxyHandlesExDividendDaysAndRejectsMissingGrowth(t *testing.T) {
+	missingGrowth := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("indicator") != "单位净值走势" {
+			t.Fatalf("indicator=%q", r.URL.Query().Get("indicator"))
+		}
+		if missingGrowth {
+			_, _ = w.Write([]byte(`[
+				{"净值日期":"2026-09-02T00:00:00.000","单位净值":4.000,"日增长率":0.0},
+				{"净值日期":"2026-09-03T00:00:00.000","单位净值":4.040,"日增长率":null}
+			]`))
+			return
+		}
+		// Includes an ancient inception row with null growth (outside window),
+		// an ordinary day (uses exact unit-NAV ratio), and an ex-dividend day
+		// where unit NAV drops 18% while official daily growth rate is +0.54%.
+		_, _ = w.Write([]byte(`[
+			{"净值日期":"2010-05-01T00:00:00.000","单位净值":1.000,"日增长率":null},
+			{"净值日期":"2026-09-01T00:00:00.000","单位净值":3.992,"日增长率":0.88},
+			{"净值日期":"2026-09-02T00:00:00.000","单位净值":4.017,"日增长率":0.63},
+			{"净值日期":"2026-09-03T00:00:00.000","单位净值":3.290,"日增长率":0.54}
+		]`))
+	}))
+	defer server.Close()
+
+	client := NewAKToolsClient(server.URL, time.Second)
+	client.Now = func() time.Time { return time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC) }
+	series, err := client.FundAdjustedNAVProxy(context.Background(), "160213")
+	if err != nil || series.Basis != "adjusted_nav_proxy" || len(series.Points) != 3 {
+		t.Fatalf("series=%+v err=%v", series, err)
+	}
+	day1Ret := series.Points[1].Value/series.Points[0].Value - 1
+	wantDay1 := 4.017/3.992 - 1
+	if day1Ret < wantDay1-1e-12 || day1Ret > wantDay1+1e-12 {
+		t.Fatalf("ordinary day return=%g, want exact unit ratio %g", day1Ret, wantDay1)
+	}
+	day2Ret := series.Points[2].Value/series.Points[1].Value - 1
+	if day2Ret < 0.0054-1e-12 || day2Ret > 0.0054+1e-12 {
+		t.Fatalf("ex-dividend day return=%g, want official growth rate 0.0054", day2Ret)
+	}
+
+	missingGrowth = true
+	if _, err := client.FundAdjustedNAVProxy(context.Background(), "160213"); err == nil {
+		t.Fatal("expected rejection when daily growth rate is missing inside window")
+	}
+}
+
 func TestAKToolsETFUsesRealNameAndIOPVFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[{"代码":"513100","名称":"纳指ETF国泰","最新价":3,"IOPV实时估值":2,"基金折价率":-50}]`))

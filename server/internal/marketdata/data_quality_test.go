@@ -129,7 +129,7 @@ func TestTrackingErrorRejectsOutlierJumpsDateShiftsAndUncorrelatedSeries(t *test
 	}
 
 	// Normal closely-tracking fund passes with low realistic annualized tracking error.
-	te, count, _, reason := AnnualizedTrackingError(fund, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now)
+	te, count, _, reason := AnnualizedTrackingError(fund, "adjusted_nav_proxy", base, "adjusted_close_cny_proxy", now)
 	if reason != "" || count != 159 || te <= 0 || te > 0.02 {
 		t.Fatalf("expected realistic tracking error, got te=%f count=%d reason=%q", te, count, reason)
 	}
@@ -163,5 +163,15 @@ func TestTrackingErrorRejectsOutlierJumpsDateShiftsAndUncorrelatedSeries(t *test
 	}
 	if _, _, _, reason := AnnualizedTrackingError(uncorrelated, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now); reason != "基金净值与基准收益相关性异常" {
 		t.Fatalf("expected low-correlation rejection, got reason=%q", reason)
+	}
+
+	// 4) Dividend-diluted cumulative NAV (high correlation ~1.0, but beta ~0.40) must be rejected.
+	diluted := make([]SeriesPoint, len(base))
+	for i := range base {
+		// Adding large constant historical cash dividends (D = 150 on base ~100) shrinks daily returns to ~40%.
+		diluted[i] = SeriesPoint{Date: base[i].Date, Value: base[i].Value + 150.0}
+	}
+	if _, _, _, reason := AnnualizedTrackingError(diluted, "cumulative_nav_proxy", base, "adjusted_close_cny_proxy", now); reason != "基金净值与基准波动比例异常" {
+		t.Fatalf("expected dividend-diluted beta rejection, got reason=%q", reason)
 	}
 }

@@ -188,14 +188,23 @@ func (c *Collector) refreshFreeTracking(ctx context.Context) error {
 func (c *Collector) freeTrackingSeries(ctx context.Context, share database.FundShare) (NAVSeries, string, error) {
 	switch share.Venue {
 	case "otc":
-		series, err := c.AKTools.FundCumulativeNAV(ctx, share.FundCode)
+		series, err := c.AKTools.FundAdjustedNAVProxy(ctx, share.FundCode)
+		if err != nil {
+			series, err = c.AKTools.FundCumulativeNAV(ctx, share.FundCode)
+		}
 		return series, "fund_cumulative_nav_proxy", err
 	case "etf":
-		// The public cumulative-NAV route covers exchange-traded QDII funds more
-		// reliably than fund_etf_fund_info_em in the pinned AKShare release. Keep
-		// the ETF-specific route only as a NAV fallback. Market-price deviation is
-		// deliberately not returned as fund tracking error.
-		series, err := c.AKTools.FundCumulativeNAV(ctx, share.FundCode)
+		// Prefer dividend/split-adjusted proxy NAV derived from unit NAV and
+		// official daily growth rate so historical cash dividends cannot dilute
+		// daily returns. Fall back to the ETF-specific NAV route and cumulative
+		// NAV only when unavailable; market price is never used for tracking error.
+		series, err := c.AKTools.FundAdjustedNAVProxy(ctx, share.FundCode)
+		if err != nil {
+			series, err = c.AKTools.FundETFAdjustedNAVProxy(ctx, share.FundCode)
+		}
+		if err != nil {
+			series, err = c.AKTools.FundCumulativeNAV(ctx, share.FundCode)
+		}
 		if err != nil {
 			series, err = c.AKTools.FundETFCumulativeNAV(ctx, share.FundCode)
 		}

@@ -511,7 +511,7 @@ func (s *QDIIService) trackingError(code, venue, benchmark string) AssistantValu
 		}
 		if cachedErr == nil && validCachedTracking(cached, benchmark, now) {
 			fresh := s.freshness(cachedSnap)
-			basisLabel := " · 累计净值代理口径"
+			basisLabel := " · 复权净值代理口径"
 			display := fmt.Sprintf("%.2f%% · 相对 %s%s · %d 个共同观测日 · %s", cached.Value*100, cached.BenchmarkSymbol, basisLabel, cached.Count, cached.Through.Format("2006-01-02"))
 			return knownValue(cached.Value, display, cachedSnap.Provider, cachedSnap.SourceURL, cached.Through, fresh)
 		}

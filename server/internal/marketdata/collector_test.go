@@ -161,7 +161,7 @@ func TestRefreshFXFallsBackToSAFE(t *testing.T) {
 	}
 }
 
-func TestETFTrackingPrefersPublicCumulativeNAVPerFund(t *testing.T) {
+func TestETFTrackingPrefersPublicAdjustedNAVPerFund(t *testing.T) {
 	publicNAVCalls := map[string]int{}
 	etfNAVCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +171,7 @@ func TestETFTrackingPrefersPublicCumulativeNAVPerFund(t *testing.T) {
 			etfNAVCalls++
 			_, _ = w.Write([]byte(`[]`))
 		case "fund_open_fund_info_em":
-			if r.URL.Query().Get("indicator") != "累计净值走势" {
+			if r.URL.Query().Get("indicator") != "单位净值走势" {
 				t.Fatalf("indicator=%q", r.URL.Query().Get("indicator"))
 			}
 			publicNAVCalls[code]++
@@ -179,7 +179,7 @@ func TestETFTrackingPrefersPublicCumulativeNAVPerFund(t *testing.T) {
 				http.Error(w, "temporary upstream failure", http.StatusBadGateway)
 				return
 			}
-			_, _ = w.Write([]byte(`[{"净值日期":"2026-09-03T00:00:00.000","累计净值":1.20},{"净值日期":"2026-09-04T00:00:00.000","累计净值":1.21}]`))
+			_, _ = w.Write([]byte(`[{"净值日期":"2026-09-03T00:00:00.000","单位净值":1.20,"日增长率":0.50},{"净值日期":"2026-09-04T00:00:00.000","单位净值":1.212,"日增长率":1.00}]`))
 		default:
 			t.Fatalf("must not fall back to price after public NAV succeeds: %s", r.URL.Path)
 		}
@@ -191,7 +191,7 @@ func TestETFTrackingPrefersPublicCumulativeNAVPerFund(t *testing.T) {
 	collector := &Collector{AKTools: client}
 	for _, code := range []string{"513100", "513500"} {
 		series, kind, err := collector.freeTrackingSeries(context.Background(), database.FundShare{FundCode: code, Venue: "etf"})
-		if err != nil || kind != "fund_etf_tracking_series" || series.Basis != "cumulative_nav_proxy" || len(series.Points) != 2 {
+		if err != nil || kind != "fund_etf_tracking_series" || series.Basis != "adjusted_nav_proxy" || len(series.Points) != 2 {
 			t.Fatalf("code=%s series=%+v kind=%s err=%v", code, series, kind, err)
 		}
 	}

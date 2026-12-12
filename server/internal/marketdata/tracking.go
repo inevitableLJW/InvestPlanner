@@ -16,9 +16,11 @@ type TrackingErrorResult struct {
 }
 
 const (
-	TrackingMethodVersion  = 5
+	TrackingMethodVersion  = 6
 	maxDailyTrackingDiff   = 0.10
 	minTrackingCorrelation = 0.80
+	minTrackingBeta        = 0.65
+	maxTrackingBeta        = 1.35
 )
 
 func trackingWindow(points []SeriesPoint, now time.Time) []SeriesPoint {
@@ -55,7 +57,7 @@ func validSeries(points []SeriesPoint, now time.Time) bool {
 
 func AnnualizedTrackingError(fund []SeriesPoint, fundBasis string, benchmark []SeriesPoint, benchmarkBasis string, now time.Time) (float64, int, time.Time, string) {
 	strict := fundBasis == "adjusted_nav" && benchmarkBasis == "total_return"
-	proxy := fundBasis == "cumulative_nav_proxy" && benchmarkBasis == "adjusted_close_cny_proxy"
+	proxy := (fundBasis == "adjusted_nav_proxy" || fundBasis == "cumulative_nav_proxy") && benchmarkBasis == "adjusted_close_cny_proxy"
 	if !strict && !proxy {
 		return 0, 0, time.Time{}, "收益口径不兼容"
 	}
@@ -111,13 +113,18 @@ func annualizeMatchedReturns(matched []matchedReturn, through, now time.Time) (f
 		diffs[i] = diff
 		mean += diff
 	}
-	if corr, ok := pearsonCorrelation(fundVals, baseVals); ok && corr < minTrackingCorrelation {
-		lagForward, okForward := pearsonCorrelation(fundVals[1:], baseVals[:len(baseVals)-1])
-		lagBackward, okBackward := pearsonCorrelation(fundVals[:len(fundVals)-1], baseVals[1:])
-		if (okForward && lagForward >= minTrackingCorrelation) || (okBackward && lagBackward >= minTrackingCorrelation) {
-			return 0, len(matched), through, "基金净值与基准日期存在错位"
+	if corr, beta, ok := correlationAndBeta(fundVals, baseVals); ok {
+		if corr < minTrackingCorrelation {
+			lagForward, _, okForward := correlationAndBeta(fundVals[1:], baseVals[:len(baseVals)-1])
+			lagBackward, _, okBackward := correlationAndBeta(fundVals[:len(fundVals)-1], baseVals[1:])
+			if (okForward && lagForward >= minTrackingCorrelation) || (okBackward && lagBackward >= minTrackingCorrelation) {
+				return 0, len(matched), through, "基金净值与基准日期存在错位"
+			}
+			return 0, len(matched), through, "基金净值与基准收益相关性异常"
 		}
-		return 0, len(matched), through, "基金净值与基准收益相关性异常"
+		if beta < minTrackingBeta || beta > maxTrackingBeta {
+			return 0, len(matched), through, "基金净值与基准波动比例异常"
+		}
 	}
 	mean /= float64(len(diffs))
 	sum := 0.0
@@ -132,9 +139,9 @@ func annualizeMatchedReturns(matched []matchedReturn, through, now time.Time) (f
 	return value, len(diffs), through, ""
 }
 
-func pearsonCorrelation(xs, ys []float64) (float64, bool) {
+func correlationAndBeta(xs, ys []float64) (float64, float64, bool) {
 	if len(xs) != len(ys) || len(xs) < 2 {
-		return 0, false
+		return 0, 0, false
 	}
 	meanX, meanY := 0.0, 0.0
 	for i := range xs {
@@ -154,13 +161,13 @@ func pearsonCorrelation(xs, ys []float64) (float64, bool) {
 	stdX := math.Sqrt(varX / float64(len(xs)-1))
 	stdY := math.Sqrt(varY / float64(len(ys)-1))
 	if stdX <= 1e-6 || stdY <= 1e-6 {
-		return 0, false
+		return 0, 0, false
 	}
 	denom := math.Sqrt(varX * varY)
-	if denom <= 0 || math.IsNaN(denom) || math.IsInf(denom, 0) {
-		return 0, false
+	if denom <= 0 || math.IsNaN(denom) || math.IsInf(denom, 0) || varY <= 0 {
+		return 0, 0, false
 	}
-	return cov / denom, true
+	return cov / denom, cov / varY, true
 }
 
 func seriesReturns(points []SeriesPoint, from time.Time) map[returnInterval]float64 {

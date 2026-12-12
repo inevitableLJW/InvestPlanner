@@ -180,6 +180,26 @@ func (c *AKToolsClient) FundNAV(ctx context.Context, code string) (NAVSeries, er
 	return NAVSeries{FundCode: code, Basis: "unit_nav", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: c.Now().UTC()}}, nil
 }
 
+// FundAdjustedNAVProxy builds a dividend/split-adjusted proxy NAV curve from
+// EastMoney's unit NAV and official daily growth rate ("日增长率"). Using
+// cumulative NAV directly understates returns for funds with large historical
+// cash dividends (such as older LOF/feeder shares) because dividends are added
+// linearly to the denominator. On normal trading days exact unit-NAV ratios are
+// used to avoid 0.01% growth-rate rounding noise; on ex-dividend or split days
+// the official daily growth rate preserves total-return continuity.
+func (c *AKToolsClient) FundAdjustedNAVProxy(ctx context.Context, code string) (NAVSeries, error) {
+	now := c.Now().UTC()
+	rows, source, err := c.rows(ctx, "fund_open_fund_info_em", url.Values{"symbol": {code}, "indicator": {"单位净值走势"}})
+	if err != nil {
+		return NAVSeries{}, err
+	}
+	points, err := parseAdjustedNAVProxyPoints(rows, []string{"净值日期", "日期"}, []string{"单位净值", "净值"}, []string{"日增长率"}, now.AddDate(-1, 0, -30))
+	if err != nil {
+		return NAVSeries{}, err
+	}
+	return NAVSeries{FundCode: code, Basis: "adjusted_nav_proxy", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: now}}, nil
+}
+
 // FundCumulativeNAV returns EastMoney's cumulative NAV curve. It is kept under
 // an explicit proxy basis because cumulative NAV is not the same contractual
 // return basis as an authorized adjusted NAV series.
@@ -195,8 +215,28 @@ func (c *AKToolsClient) FundCumulativeNAV(ctx context.Context, code string) (NAV
 	return NAVSeries{FundCode: code, Basis: "cumulative_nav_proxy", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: c.Now().UTC()}}, nil
 }
 
+// FundETFAdjustedNAVProxy builds the dividend/split-adjusted proxy NAV curve
+// from EastMoney's ETF-specific historical NAV endpoint when the general public
+// open-fund route is unavailable.
+func (c *AKToolsClient) FundETFAdjustedNAVProxy(ctx context.Context, code string) (NAVSeries, error) {
+	now := c.Now().UTC()
+	rows, source, err := c.rows(ctx, "fund_etf_fund_info_em", url.Values{
+		"fund":       {code},
+		"start_date": {now.AddDate(-1, 0, -30).Format("20060102")},
+		"end_date":   {now.Format("20060102")},
+	})
+	if err != nil {
+		return NAVSeries{}, err
+	}
+	points, err := parseAdjustedNAVProxyPoints(rows, []string{"净值日期", "日期"}, []string{"单位净值", "净值"}, []string{"日增长率"}, now.AddDate(-1, 0, -30))
+	if err != nil {
+		return NAVSeries{}, err
+	}
+	return NAVSeries{FundCode: code, Basis: "adjusted_nav_proxy", Points: points, Meta: SourceMeta{Provider: "aktools", SourceURL: source, ObservedAt: points[len(points)-1].Date, FetchedAt: now}}, nil
+}
+
 // FundETFCumulativeNAV returns the exchange-traded fund's published cumulative
-// NAV. It is used as a NAV fallback when the public cumulative-NAV endpoint is unavailable.
+// NAV. It is kept as a secondary NAV fallback when daily growth rates are absent.
 func (c *AKToolsClient) FundETFCumulativeNAV(ctx context.Context, code string) (NAVSeries, error) {
 	now := c.Now().UTC()
 	rows, source, err := c.rows(ctx, "fund_etf_fund_info_em", url.Values{
@@ -446,6 +486,85 @@ func parseCNYCents(v any) *int64 {
 	cents := int64(*p*100 + 0.5)
 	return &cents
 }
+type navGrowthPoint struct {
+	Date      time.Time
+	UnitNAV   float64
+	GrowthPct *float64
+}
+
+func parseAdjustedNAVProxyPoints(rows []map[string]any, dateKeys, unitKeys, growthKeys []string, since time.Time) ([]SeriesPoint, error) {
+	rawPoints := make([]navGrowthPoint, 0, len(rows))
+	for _, row := range rows {
+		d, ok := textField(row, dateKeys...)
+		if !ok {
+			return nil, fmt.Errorf("series date contract changed")
+		}
+		date, err := parseDate(d)
+		if err != nil {
+			return nil, fmt.Errorf("series date contract changed")
+		}
+		if !since.IsZero() && date.Before(since) {
+			continue
+		}
+		rawUnit := first(row, unitKeys...)
+		if rawUnit == nil {
+			continue
+		}
+		unit := parseFloatPtr(rawUnit)
+		if unit == nil || *unit <= 0 {
+			return nil, fmt.Errorf("series value contract changed")
+		}
+		rawGrowth := first(row, growthKeys...)
+		var growth *float64
+		if rawGrowth != nil {
+			s, ok := valueString(rawGrowth)
+			if ok && s != "--" {
+				parsed := parseFloatPtr(rawGrowth)
+				if parsed == nil {
+					return nil, fmt.Errorf("series growth contract changed")
+				}
+				growth = parsed
+			}
+		}
+		rawPoints = append(rawPoints, navGrowthPoint{Date: date, UnitNAV: *unit, GrowthPct: growth})
+	}
+	if len(rawPoints) < 2 {
+		return nil, fmt.Errorf("empty series")
+	}
+	sort.Slice(rawPoints, func(i, j int) bool { return rawPoints[i].Date.Before(rawPoints[j].Date) })
+	for i := 1; i < len(rawPoints); i++ {
+		if rawPoints[i].Date.Equal(rawPoints[i-1].Date) {
+			return nil, fmt.Errorf("duplicate series date")
+		}
+	}
+	points := make([]SeriesPoint, 0, len(rawPoints))
+	adj := 1.0
+	points = append(points, SeriesPoint{Date: rawPoints[0].Date, Value: adj})
+	for i := 1; i < len(rawPoints); i++ {
+		if rawPoints[i].GrowthPct == nil {
+			return nil, fmt.Errorf("missing daily growth rate for adjusted nav proxy")
+		}
+		eqRet := *rawPoints[i].GrowthPct / 100
+		if eqRet <= -1 || math.IsNaN(eqRet) || math.IsInf(eqRet, 0) {
+			return nil, fmt.Errorf("invalid daily growth rate")
+		}
+		unitRet := rawPoints[i].UnitNAV/rawPoints[i-1].UnitNAV - 1
+		stepRet := eqRet
+		// Use exact 4-decimal unit-NAV ratio on ordinary days so 0.01% growth-rate
+		// rounding does not accumulate; fall back to the official growth rate on
+		// ex-dividend or share-split days where raw unit NAV jumps.
+		if math.Abs(unitRet-eqRet) <= 0.001 && unitRet > -1 {
+			stepRet = unitRet
+		}
+		adj *= 1 + stepRet
+		if adj <= 0 || math.IsNaN(adj) || math.IsInf(adj, 0) {
+			return nil, fmt.Errorf("adjusted nav out of range")
+		}
+		points = append(points, SeriesPoint{Date: rawPoints[i].Date, Value: adj})
+	}
+	return points, nil
+}
+
 func parsePoints(rows []map[string]any, dateKeys, valueKeys []string, since ...time.Time) ([]SeriesPoint, error) {
 	points := make([]SeriesPoint, 0, len(rows))
 	for _, row := range rows {
